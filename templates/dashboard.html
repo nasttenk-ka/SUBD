@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Панель управления</title>
+</head>
+<body>
+    <h2>Добро пожаловать, {{ session.name }}!</h2>
+    {% if session.type == 'client' %}
+        <button onclick="createOrder()">Создать заказ</button>
+    {% elif session.type == 'employee' %}
+        <button onclick="viewAuditLog()">Просмотреть журнал</button>
+    {% endif %}
+    <button onclick="logout()">Выход</button>
+
+    <script>
+        function logout() {
+            fetch('/logout').then(() => window.location = '/');
+        }
+
+        function createOrder() {
+            // Открыть форму создания заказа
+            window.location = '/create-order';
+        }
+
+        function viewAuditLog() {
+            window.location = '/audit-log';
+        }
+    </script>
+</body>
+</html>
