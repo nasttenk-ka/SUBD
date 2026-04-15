@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+
+{% block title %}OrderFlow - Заказы{% endblock %}
+
+{% block content %}
+<section class="card">
+    <h1>Заказы</h1>
+    <form method="get" class="form-inline">
+        <label>Фильтр статуса</label>
+        <select name="status">
+            <option value="">Все</option>
+            <option value="CREATED">CREATED</option>
+            <option value="IN_PROGRESS">IN_PROGRESS</option>
+            <option value="DONE">DONE</option>
+            <option value="CANCELLED">CANCELLED</option>
+        </select>
+        <button class="btn" type="submit">Применить</button>
+    </form>
+</section>
+
+<section class="card">
+    <h2>Создать заказ</h2>
+    <form method="post" class="form-grid columns-3">
+        <label>Услуги (множественный выбор)</label>
+        <select name="service_ids" multiple required>
+            {% for service in services %}
+            <option value="{{ service.id }}">{{ service.name }} ({{ service.price }})</option>
+            {% endfor %}
+        </select>
+
+        <label>Порт</label>
+        <select name="port_id">
+            <option value="">Не выбран</option>
+            {% for port in ports %}
+            <option value="{{ port.id }}">{{ port.name }} / {{ port.city }}</option>
+            {% endfor %}
+        </select>
+
+        <label>ID назначенного сотрудника (опционально)</label>
+        <input name="assigned_employee_id" type="number" min="1" placeholder="Например: 1">
+        <button class="btn primary" type="submit">Создать</button>
+    </form>
+</section>
+
+<section class="card">
+    <table>
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Клиент</th>
+                <th>Статус</th>
+                <th>Сумма</th>
+                <th>Порт</th>
+                <th>Создан</th>
+                <th>Обновить</th>
+                <th>Удалить</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for order in orders %}
+            <tr>
+                <td>{{ order.id }}</td>
+                <td>{{ order.client_username }} ({{ order.client_id }})</td>
+                <td>{{ order.status }}</td>
+                <td>{{ order.amount }}</td>
+                <td>{{ order.port_name or '-' }}</td>
+                <td>{{ order.created_at }}</td>
+                <td>
+                    <form method="post" action="{{ url_for('update_order', order_id=order.id) }}" class="form-inline">
+                        <select name="status">
+                            <option value="CREATED">CREATED</option>
+                            <option value="IN_PROGRESS">IN_PROGRESS</option>
+                            <option value="DONE">DONE</option>
+                            <option value="CANCELLED">CANCELLED</option>
+                        </select>
+                        <button class="btn" type="submit">OK</button>
+                    </form>
+                </td>
+                <td>
+                    <form method="post" action="{{ url_for('delete_order', order_id=order.id) }}">
+                        <button class="btn danger" type="submit">Удалить</button>
+                    </form>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endblock %}

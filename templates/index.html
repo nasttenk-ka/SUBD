@@ -1,11 +1,21 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Магазин услуг</title>
-</head>
-<body>
-    <h1>Добро пожаловать!</h1>
-    <button onclick="window.location='/login'">Войти</button>
-    <button onclick="window.location='/register'">Регистрация</button>
-</body>
-</html>
+{% extends "base.html" %}
+
+{% block title %}OrderFlow - Главная{% endblock %}
+
+{% block content %}
+<section class="hero card">
+    <h1>Система управления заказами </h1>
+    <p>
+        совместка
+    </p>
+    <div class="actions">
+        <a class="btn primary" href="{{ url_for('login') }}">Войти в систему</a>
+        <a class="btn" href="{{ url_for('health') }}">Проверка health</a>
+    </div>
+    <div class="credentials">
+        <h3>Тестовые учетные записи</h3>
+        <p><b>admin</b> / admin123</p>
+        <p><b>user1</b> / user123</p>
+    </div>
+</section>
+{% endblock %}

@@ -1,30 +1,37 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Панель управления</title>
-</head>
-<body>
-    <h2>Добро пожаловать, {{ session.name }}!</h2>
-    {% if session.type == 'client' %}
-        <button onclick="createOrder()">Создать заказ</button>
-    {% elif session.type == 'employee' %}
-        <button onclick="viewAuditLog()">Просмотреть журнал</button>
+{% extends "base.html" %}
+
+{% block title %}OrderFlow - Панель{% endblock %}
+
+{% block content %}
+<section class="card">
+    <h1>Панель пользователя</h1>
+    <p><b>Логин:</b> {{ user.username }}</p>
+    <p><b>Роль:</b> {{ user.role }}</p>
+</section>
+
+<section class="cards">
+    <article class="card">
+        <h3>Заказы</h3>
+        <p>Создание, обновление и удаление заказов с кешированием в Redis.</p>
+        <a class="btn" href="{{ url_for('orders') }}">Открыть раздел</a>
+    </article>
+
+    {% if user.role == 'ADMIN' %}
+    <article class="card">
+        <h3>Пользователи</h3>
+        <p>Управление группами ADMIN/USER с инвалидацией кеша.</p>
+        <a class="btn" href="{{ url_for('users') }}">Открыть раздел</a>
+    </article>
+    <article class="card">
+        <h3>Логи MongoDB</h3>
+        <p>Фильтрация по пользователю, типу события и периоду.</p>
+        <a class="btn" href="{{ url_for('logs') }}">Открыть раздел</a>
+    </article>
+    <article class="card">
+        <h3>Аналитика</h3>
+        <p>Агрегатные отчеты и экспорт JSON/CSV.</p>
+        <a class="btn" href="{{ url_for('reports') }}">Открыть раздел</a>
+    </article>
     {% endif %}
-    <button onclick="logout()">Выход</button>
-
-    <script>
-        function logout() {
-            fetch('/logout').then(() => window.location = '/');
-        }
-
-        function createOrder() {
-            // Открыть форму создания заказа
-            window.location = '/create-order';
-        }
-
-        function viewAuditLog() {
-            window.location = '/audit-log';
-        }
-    </script>
-</body>
-</html>
+</section>
+{% endblock %}

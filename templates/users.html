@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+
+{% block title %}OrderFlow - Пользователи{% endblock %}
+
+{% block content %}
+<section class="card">
+    <h1>Управление пользователями</h1>
+    <form method="post" class="form-grid columns-4">
+        <input name="username" placeholder="Логин" required>
+        <input name="full_name" placeholder="ФИО" required>
+        <input name="password" placeholder="Пароль" required>
+        <select name="role">
+            <option value="USER">USER</option>
+            <option value="ADMIN">ADMIN</option>
+        </select>
+        <button class="btn primary" type="submit">Создать пользователя</button>
+    </form>
+</section>
+
+<section class="card">
+    <table>
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Логин</th>
+                <th>ФИО</th>
+                <th>Роль</th>
+                <th>Создан</th>
+                <th>Действие</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in users %}
+            <tr>
+                <td>{{ row.id }}</td>
+                <td>{{ row.username }}</td>
+                <td>{{ row.full_name }}</td>
+                <td>{{ row.role }}</td>
+                <td>{{ row.created_at }}</td>
+                <td>
+                    {% if row.id != user.id %}
+                    <form method="post" action="{{ url_for('delete_user', user_id=row.id) }}">
+                        <button class="btn danger" type="submit">Удалить</button>
+                    </form>
+                    {% else %}
+                    <span class="muted">Текущий</span>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endblock %}

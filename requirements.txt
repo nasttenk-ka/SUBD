@@ -1,0 +1,4 @@
+Flask==3.0.3
+PyJWT==2.9.0
+redis==5.0.8
+pymongo==4.8.0

@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block title %}OrderFlow - Логи{% endblock %}
+
+{% block content %}
+<section class="card">
+    <h1>Журнал событий MongoDB</h1>
+    <form method="get" class="form-grid columns-4">
+        <input name="username" placeholder="username">
+        <input name="event_type" placeholder="event_type">
+        <input name="start" type="datetime-local">
+        <input name="end" type="datetime-local">
+        <button class="btn" type="submit">Фильтровать</button>
+    </form>
+</section>
+
+<section class="card">
+    <table>
+        <thead>
+            <tr>
+                <th>Время</th>
+                <th>Тип</th>
+                <th>Действие</th>
+                <th>Пользователь</th>
+                <th>Уровень</th>
+                <th>Детали</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for item in logs %}
+            <tr>
+                <td>{{ item.created_at }}</td>
+                <td>{{ item.event_type }}</td>
+                <td>{{ item.action }}</td>
+                <td>{{ item.username or '-' }}</td>
+                <td>{{ item.level }}</td>
+                <td><pre>{{ item.details }}</pre></td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endblock %}

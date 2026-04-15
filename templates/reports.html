@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block title %}OrderFlow - Отчеты{% endblock %}
+
+{% block content %}
+<section class="card">
+    <h1>Агрегационные отчеты</h1>
+    <form method="get" class="form-inline">
+        <label>Период активности</label>
+        <select name="period">
+            <option value="day" {% if period == 'day' %}selected{% endif %}>День</option>
+            <option value="week" {% if period == 'week' %}selected{% endif %}>Неделя</option>
+            <option value="month" {% if period == 'month' %}selected{% endif %}>Месяц</option>
+        </select>
+        <button class="btn" type="submit">Обновить</button>
+        <a class="btn" href="{{ url_for('reports', period=period, report='activity', export='json') }}">JSON activity</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='activity', export='csv') }}">CSV activity</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='top10', export='json') }}">JSON top10</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='top10', export='csv') }}">CSV top10</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='crud', export='json') }}">JSON CRUD</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='crud', export='csv') }}">CSV CRUD</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='trends', export='json') }}">JSON trends</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='trends', export='csv') }}">CSV trends</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='anomalies', export='json') }}">JSON anomalies</a>
+        <a class="btn" href="{{ url_for('reports', period=period, report='anomalies', export='csv') }}">CSV anomalies</a>
+    </form>
+</section>
+
+<section class="cards">
+    <article class="card">
+        <h3>Активность по периодам</h3>
+        <pre>{{ activity }}</pre>
+    </article>
+    <article class="card">
+        <h3>TOP-10 активных пользователей</h3>
+        <pre>{{ top10 }}</pre>
+    </article>
+    <article class="card">
+        <h3>CRUD-распределение</h3>
+        <pre>{{ crud_stats }}</pre>
+    </article>
+    <article class="card">
+        <h3>Временные тренды</h3>
+        <pre>{{ trends }}</pre>
+    </article>
+    <article class="card">
+        <h3>Аномалии поведения</h3>
+        <pre>{{ anomalies }}</pre>
+    </article>
+</section>
+{% endblock %}

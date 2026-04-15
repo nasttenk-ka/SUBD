@@ -1,1016 +1,816 @@
-# app.py — полностью рабочая версия, без синтаксических ошибок
-from flask import Flask, render_template_string, request, session, redirect, url_for
+import csv
+import io
+import json
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from uuid import uuid4
+
+import jwt
+import redis
+from werkzeug.exceptions import HTTPException
+from flask import (
+    Flask,
+    Response,
+    flash,
+    g,
+    jsonify,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    url_for,
+)
+from pymongo import MongoClient
 from werkzeug.security import check_password_hash, generate_password_hash
-import oracledb
 
 app = Flask(__name__)
-app.secret_key = 'supersecret'
+app.config["SECRET_KEY"] = os.getenv("APP_SECRET_KEY", "dev-secret-key")
+app.config["JWT_SECRET"] = os.getenv("JWT_SECRET", "jwt-dev-secret")
+app.config["DB_PATH"] = os.getenv("DB_PATH", "data/app.db")
+app.config["JWT_TTL_SECONDS"] = int(os.getenv("JWT_TTL_SECONDS", "3600"))
+app.config["REDIS_SESSION_TTL"] = int(os.getenv("REDIS_SESSION_TTL", "3600"))
+app.config["MONGO_LOG_TTL_DAYS"] = int(os.getenv("MONGO_LOG_TTL_DAYS", "30"))
 
-DB_CONFIG = {'user': 'system', 'password': 'system', 'dsn': 'localhost:1521/XE'}
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017/")
+MONGO_DB = os.getenv("MONGO_DB", "subd_logs")
+
+redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+mongo_client = MongoClient(MONGO_URL)
+mongo_db = mongo_client[MONGO_DB]
+mongo_logs = mongo_db["logs"]
+mongo_users = mongo_db["user_profiles"]
+pubsub_listener_started = False
+
+
+def setup_mongo_indexes():
+    mongo_logs.create_index("created_at", expireAfterSeconds=60 * 60 * 24 * app.config["MONGO_LOG_TTL_DAYS"])
+    mongo_logs.create_index([("username", 1), ("event_type", 1), ("created_at", -1)])
+    mongo_users.create_index("user_id", unique=True)
+
 
 def get_db():
-    return oracledb.connect(**DB_CONFIG)
-
-def execute_query(sql, params=None, fetch=True):
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, params or [])
-            if fetch and sql.strip().upper().startswith('SELECT'):
-                cols = [c[0] for c in cur.description]
-                result = []
-                for row in cur.fetchall():
-                    # Преобразуем row (tuple) в dict
-                    row_dict = dict(zip(cols, row))
-                    # Пройдёмся по значениям и обработаем LOB
-                    for key, value in row_dict.items():
-                        # Если значение - LOB (CLOB, BLOB), прочитаем его
-                        if hasattr(value, 'read'):  # Проверка, является ли объект LOB-ом
-                            try:
-                                # Прочитаем содержимое LOB
-                                row_dict[key] = value.read()
-                            except Exception:
-                                # Если не удалось прочитать (например, соединение потеряно)
-                                # или LOB пустой, установим None или 'N/A'
-                                row_dict[key] = None
-                    result.append(row_dict)
-                return result
-            else:
-                conn.commit()
-                return {'rows': cur.rowcount}
+    if "db" not in g:
+        os.makedirs(os.path.dirname(app.config["DB_PATH"]), exist_ok=True)
+        g.db = sqlite3.connect(app.config["DB_PATH"])
+        g.db.row_factory = sqlite3.Row
+    return g.db
 
 
-def log_action(user_type, user_id, action_type, table_name=None, record_id=None, details=None):
-    """
-    Записывает действие в таблицу "AuditLog".
-    :param user_type: 'client', 'employee', 'admin' или 'unknown'
-    :param user_id: ID пользователя (clientid/employeeid), может быть None
-    :param action_type: 'LOGIN', 'FAILED_LOGIN', 'REGISTER', 'ADD_USER', 'DELETE_USER', 'CREATE_ORDER', 'UPDATE_ORDER', 'DELETE_ORDER' и т.д.
-    :param table_name: имя таблицы, если применимо (например, 'clients', 'employees', 'orders')
-    :param record_id: ID записи, если применимо
-    :param details: дополнительные детали (строка, CLOB)
-    """
+@app.teardown_appcontext
+def close_db(error):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def execute_sql(sql, params=(), fetch="none", log_query=True):
+    db = get_db()
+    started = time.time()
+    cur = db.execute(sql, params)
+    if fetch == "one":
+        result = cur.fetchone()
+    elif fetch == "all":
+        result = cur.fetchall()
+    else:
+        result = cur.rowcount
+    db.commit()
+    elapsed_ms = int((time.time() - started) * 1000)
+
+    if log_query:
+        log_event(
+            event_type="DB_QUERY",
+            action="SQL_EXECUTION",
+            level="INFO",
+            details={"sql": sql.split("(")[0][:200], "elapsed_ms": elapsed_ms},
+        )
+    return result
+
+
+def row_to_dict(row):
+    return dict(row) if row is not None else None
+
+
+def rows_to_dicts(rows):
+    return [dict(row) for row in rows]
+
+
+def json_dumps(data):
+    return json.dumps(data, default=str, ensure_ascii=False)
+
+
+def cache_get(key):
+    raw = redis_client.get(key)
+    if not raw:
+        return None
+    return json.loads(raw)
+
+
+def cache_set(key, value, ttl):
+    redis_client.setex(key, ttl, json_dumps(value))
+
+
+def invalidate_by_prefix(prefixes):
+    for prefix in prefixes:
+        for key in redis_client.scan_iter(f"{prefix}*"):
+            redis_client.delete(key)
+
+
+def publish_data_change(entity, action, record_id, actor):
+    event = {
+        "entity": entity,
+        "action": action,
+        "record_id": record_id,
+        "actor": actor,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    redis_client.publish("data_changes", json_dumps(event))
+    redis_client.lpush("pubsub:events", json_dumps(event))
+    redis_client.ltrim("pubsub:events", 0, 49)
+    log_event(event_type="SYSTEM_EVENT", action="PUBSUB_NOTIFY", details=event)
+
+
+def handle_pubsub_message(payload):
+    entity = payload.get("entity")
+    action = payload.get("action")
+    # Invalidate distributed cache on every instance when data changes.
+    if entity in {"users", "orders", "services", "ports"} and action in {"INSERT", "UPDATE", "DELETE"}:
+        invalidate_by_prefix(["cache:users_roles", "cache:orders:list:", "cache:catalog:", "cache:analytics:"])
+    redis_client.setex("pubsub:last_sync", 300, json_dumps(payload))
+
+
+def start_pubsub_listener():
+    global pubsub_listener_started
+    if pubsub_listener_started:
+        return
+
+    def _listener():
+        subscriber = redis_client.pubsub(ignore_subscribe_messages=True)
+        subscriber.subscribe("data_changes")
+        for message in subscriber.listen():
+            if message.get("type") != "message":
+                continue
+            data = message.get("data")
+            try:
+                payload = json.loads(data) if isinstance(data, str) else data
+                if isinstance(payload, dict):
+                    handle_pubsub_message(payload)
+            except Exception as exc:
+                log_event(event_type="APP_ERROR", action="PUBSUB_LISTENER_ERROR", level="ERROR", details={"error": str(exc)})
+
+    thread = threading.Thread(target=_listener, daemon=True, name="redis-pubsub-listener")
+    thread.start()
+    pubsub_listener_started = True
+
+
+def sync_user_profile(user_id):
+    user = execute_sql(
+        "SELECT id, username, full_name, role FROM users WHERE id = ?",
+        (user_id,),
+        fetch="one",
+    )
+    if user:
+        user_doc = row_to_dict(user)
+        mongo_users.update_one(
+            {"user_id": user_doc["id"]},
+            {"$set": {"user_id": user_doc["id"], "username": user_doc["username"], "full_name": user_doc["full_name"], "role": user_doc["role"]}},
+            upsert=True,
+        )
+
+
+def log_event(event_type, action, level="INFO", user_id=None, username=None, details=None):
+    doc = {
+        "created_at": datetime.now(timezone.utc),
+        "event_type": event_type,
+        "action": action,
+        "level": level,
+        "user_id": user_id,
+        "username": username,
+        "details": details or {},
+    }
     try:
-        sql = """
-            INSERT INTO "AuditLog" (LOG_ID, USER_ID, USER_TYPE, ACTION_TYPE, TABLE_NAME, RECORD_ID, DETAILS, CREATED_AT)
-            VALUES (auditlog_seq.NEXTVAL, :1, :2, :3, :4, :5, :6, SYSDATE)
-        """
-        params = [
-            user_id,
-            user_type.upper(),
-            action_type.upper(),
-            table_name or None,
-            record_id or None,
-            details or None
-        ]
-        execute_query(sql, params, fetch=False)  # fetch=False, так как это INSERT
-    except Exception as e:
-        # Логирование ошибки в консоль (можно заменить на logging)
-        print(f"⚠️ Ошибка при записи в AuditLog: {e}")
+        mongo_logs.insert_one(doc)
+    except Exception as exc:
+        print(f"Mongo log failed: {exc}")
 
 
-# ========== ВСПОМОГАТЕЛЬНЫЙ ЭНДПОИНТ (1 раз!) ==========
-@app.route('/init-db')
-def init_db():
-    pwd_hash = generate_password_hash("password")
-    execute_query("UPDATE clients SET login = 'client' || clientid, password_hash = :1, role = 'USER'", [pwd_hash])
-    execute_query("""
-        UPDATE employees 
-        SET login = 'employee' || employeeid, 
-            password_hash = :1, 
-            role = CASE WHEN employeeid = 1 THEN 'ADMIN' ELSE 'USER' END
-    """, [pwd_hash])
-    return "✅ Готово! client1 / password, employee1 / password (админ)"
+def create_jwt_token(user):
+    jti = str(uuid4())
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user["id"],
+        "username": user["username"],
+        "role": user["role"],
+        "jti": jti,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=app.config["JWT_TTL_SECONDS"])).timestamp()),
+    }
+    token = jwt.encode(payload, app.config["JWT_SECRET"], algorithm="HS256")
+    session_key = f"session:{jti}"
+    redis_client.setex(
+        session_key,
+        app.config["REDIS_SESSION_TTL"],
+        json_dumps({"user_id": user["id"], "username": user["username"], "role": user["role"]}),
+    )
+    return token
 
 
-# ========== ОСНОВНЫЕ СТРАНИЦЫ ==========
-@app.route('/')
+def decode_jwt(token):
+    return jwt.decode(token, app.config["JWT_SECRET"], algorithms=["HS256"])
+
+
+def get_token_from_request():
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[7:]
+    return request.cookies.get("access_token")
+
+
+def require_auth(admin_only=False):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            token = get_token_from_request()
+            if not token:
+                flash("Нужна авторизация.", "error")
+                return redirect(url_for("login"))
+            try:
+                payload = decode_jwt(token)
+            except jwt.ExpiredSignatureError:
+                flash("Сессия истекла. Войдите снова.", "error")
+                return redirect(url_for("login"))
+            except jwt.InvalidTokenError:
+                flash("Невалидный токен.", "error")
+                return redirect(url_for("login"))
+
+            session_key = f"session:{payload['jti']}"
+            session_data = redis_client.get(session_key)
+            if not session_data:
+                flash("Сессия завершена или не найдена в Redis.", "error")
+                return redirect(url_for("login"))
+
+            g.current_user = {
+                "id": payload["sub"],
+                "username": payload["username"],
+                "role": payload["role"],
+                "jti": payload["jti"],
+            }
+            if admin_only and g.current_user["role"] != "ADMIN":
+                return "Доступ только для администратора", 403
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+def build_catalog_cache():
+    services_key = "cache:catalog:services"
+    ports_key = "cache:catalog:ports"
+
+    services = cache_get(services_key)
+    if services is None:
+        rows = execute_sql("SELECT id, name, price FROM services ORDER BY name", fetch="all")
+        services = rows_to_dicts(rows)
+        cache_set(services_key, services, 1200)
+
+    ports = cache_get(ports_key)
+    if ports is None:
+        rows = execute_sql("SELECT id, name, city FROM ports ORDER BY name", fetch="all")
+        ports = rows_to_dicts(rows)
+        cache_set(ports_key, ports, 1200)
+    return services, ports
+
+
+def initialize_database():
+    schema_path = "sql/01_schema.sql"
+    if not os.path.exists(schema_path):
+        return
+    with open(schema_path, "r", encoding="utf-8") as f:
+        script = f.read()
+    db = get_db()
+    db.executescript(script)
+    db.commit()
+
+    user_count = execute_sql("SELECT COUNT(*) AS cnt FROM users", fetch="one")
+    if user_count["cnt"] == 0:
+        admin_hash = generate_password_hash("admin123")
+        user_hash = generate_password_hash("user123")
+        execute_sql(
+            "INSERT INTO users (username, full_name, password_hash, role) VALUES (?, ?, ?, ?)",
+            ("admin", "Администратор системы", admin_hash, "ADMIN"),
+        )
+        execute_sql(
+            "INSERT INTO users (username, full_name, password_hash, role) VALUES (?, ?, ?, ?)",
+            ("user1", "Тестовый пользователь", user_hash, "USER"),
+        )
+        execute_sql("INSERT INTO services (name, price) VALUES (?, ?)", ("Страхование груза", 1200.0))
+        execute_sql("INSERT INTO services (name, price) VALUES (?, ?)", ("Экспресс-доставка", 2800.0))
+        execute_sql("INSERT INTO services (name, price) VALUES (?, ?)", ("Таможенное сопровождение", 1600.0))
+        execute_sql("INSERT INTO ports (name, city) VALUES (?, ?)", ("Port of Rotterdam", "Rotterdam"))
+        execute_sql("INSERT INTO ports (name, city) VALUES (?, ?)", ("Port of Singapore", "Singapore"))
+        execute_sql("INSERT INTO ports (name, city) VALUES (?, ?)", ("Port of Los Angeles", "Los Angeles"))
+        sync_user_profile(1)
+        sync_user_profile(2)
+
+
+    required_ports = [
+        ("Port of Rotterdam", "Rotterdam"),
+        ("Port of Singapore", "Singapore"),
+        ("Port of Los Angeles", "Los Angeles"),
+    ]
+    for port_name, city in required_ports:
+        existing = execute_sql("SELECT id FROM ports WHERE name = ?", (port_name,), fetch="one")
+        if existing is None:
+            execute_sql("INSERT INTO ports (name, city) VALUES (?, ?)", (port_name, city))
+
+
+@app.before_request
+def bootstrap():
+    setup_mongo_indexes()
+    initialize_database()
+    # Start listener once per process to keep instances synchronized.
+    start_pubsub_listener()
+
+
+@app.route("/")
 def index():
-    return '''
-    <h1>🏦 Система управления заказами</h1>
-    <p><a href="/login">Войти</a> | <a href="/register">Регистрация (клиент)</a></p>
-    '''
+    return render_template("index.html")
 
 
-@app.route('/login', methods=['GET', 'POST'])
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "time": datetime.now(timezone.utc).isoformat()})
+
+
+@app.route("/login", methods=["GET", "POST"])
 def login():
-    if request.method == 'GET':
-        return '''
-        <h2>🔐 Вход</h2>
-        <form method="POST">
-          Логин: <input name="identifier" value="client1" required><br><br>
-          Пароль: <input name="password" type="password" value="password" required><br><br>
-          <button>Войти</button>
-        </form>
-        <p><a href="/register">Нет аккаунта?</a> | <a href="/init-db">🛠 Сбросить тестовые данные</a></p>
-        '''
-    
-    ident = request.form['identifier']
-    pwd = request.form['password']
+    if request.method == "GET":
+        return render_template("login.html")
 
-    user = None
-    res = execute_query("SELECT 'client' AS type, clientid AS id, fullname AS name, password_hash, role FROM clients WHERE login = :1", [ident])
-    if res:
-        user = res[0]
-    else:
-        res = execute_query("SELECT 'employee' AS type, employeeid AS id, fullname AS name, password_hash, role FROM employees WHERE login = :1", [ident])
-        if res:
-            user = res[0]
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    if not username or not password:
+        flash("Введите логин и пароль.", "error")
+        return redirect(url_for("login"))
 
-    if not user or not check_password_hash(user['PASSWORD_HASH'], pwd):
-        # 👇 Логируем неудачную попытку входа
-        log_action(
-            user_type='unknown',
-            user_id=None,
-            action_type='FAILED_LOGIN',
-            details=f"Неудачная попытка входа для логина: {ident}"
-        )
-        return "❌ Неверный логин или пароль", 401
+    block_key = f"login:block:{username}"
+    if redis_client.get(block_key):
+        flash("Пользователь временно заблокирован на 10 минут из-за 3 неудачных попыток.", "error")
+        log_event(event_type="AUTH_EVENT", action="LOGIN_BLOCKED", username=username, details={"reason": "redis_blacklist"})
+        return redirect(url_for("login"))
 
-    session.update({
-        'user_id': user['ID'],
-        'type': user['TYPE'],
-        'role': user['ROLE'],
-        'name': user['NAME'],
-        'logged_in': True
-    })
-    # 👇 Логируем успешный вход
-    log_action(
-        user_type=user['TYPE'],
-        user_id=user['ID'],
-        action_type='LOGIN',
-        details=f"Успешный вход под логином {ident}"
+    user = execute_sql(
+        "SELECT id, username, full_name, password_hash, role FROM users WHERE username = ?",
+        (username,),
+        fetch="one",
     )
-    return redirect('/dashboard')
 
-
-@app.route('/register', methods=['GET', 'POST'])
-def register():
-    if request.method == 'GET':
-        return '''
-        <h2>📝 Регистрация клиента</h2>
-        <form method="POST">
-          ФИО: <input name="fullname" required><br><br>
-          Фирма: <input name="company"><br><br>
-          Город: <input name="city"><br><br>
-          Адрес: <input name="address"><br><br>
-          Телефон: <input name="phone"><br><br>
-          Логин: <input name="login" required><br><br>
-          Пароль: <input name="password" type="password" required><br><br>
-          <button>Зарегистрироваться</button>
-        </form>
-        <a href="/">← Назад</a>
-        '''
-
-    try:
-        pwd_hash = generate_password_hash(request.form['password'])
-        execute_query("""
-            INSERT INTO clients (clientid, fullname, company, city, address, phone_fax, login, password_hash, role)
-            VALUES (client_seq.NEXTVAL, :1, :2, :3, :4, :5, :6, :7, 'USER')
-        """, [
-            request.form['fullname'],
-            request.form['company'],
-            request.form['city'],
-            request.form['address'],
-            request.form['phone'],
-            request.form['login'],
-            pwd_hash
-        ])
-
-        # 👇 Логируем регистрацию
-        log_action(
-            user_type='client',
-            user_id=None,  # ID неизвестен на момент вставки
-            action_type='REGISTER',
-            table_name='clients',
-            details=f"Зарегистрирован клиент: {request.form['fullname']}, логин: {request.form['login']}"
+    if not user or not check_password_hash(user["password_hash"], password):
+        fail_key = f"login:fails:{username}"
+        fails = redis_client.incr(fail_key)
+        redis_client.expire(fail_key, 600)
+        if fails >= 3:
+            redis_client.setex(block_key, 600, "1")
+        log_event(
+            event_type="AUTH_EVENT",
+            action="LOGIN_FAILED",
+            username=username,
+            details={"fails": fails, "blacklisted": fails >= 3},
         )
+        flash("Неверный логин или пароль.", "error")
+        return redirect(url_for("login"))
 
-        return "✅ Регистрация успешна! <a href='/login'>→ Войти</a>"
-    except Exception as e:
-        return f"❌ Ошибка: {str(e)}", 500
+    redis_client.delete(f"login:fails:{username}")
+    redis_client.delete(block_key)
 
+    user_data = row_to_dict(user)
+    token = create_jwt_token(user_data)
+    log_event(event_type="AUTH_EVENT", action="LOGIN_SUCCESS", user_id=user_data["id"], username=user_data["username"])
+    publish_data_change("session", "LOGIN", user_data["id"], user_data["username"])
 
-@app.route('/dashboard')
-def dashboard():
-    if not session.get('logged_in'):
-        return redirect('/login')
-    
-    user_info = f"""
-    <h1>🏠 Панель: {session['name']}</h1>
-    <p>Тип: <b>{session['type']}</b>, Роль: <b>{session['role']}</b></p>
-    <hr>
-    <a href="/logout">🚪 Выйти</a><br><br>
-    """
-    
-    if session['type'] == 'client':
-        user_info += '<a href="/order/create">➕ Создать заказ</a><br>'
-        user_info += '<a href="/order/list">📋 Мои заказы</a><br>'
-    elif session['role'] == 'ADMIN':
-        user_info += '<a href="/admin/users">⚙️ Управление пользователями</a><br>'
-        user_info += '<a href="/admin/audit">⚙️ Логи</a><br>'
-        user_info += '<a href="/admin/orders">📋 Все заказы</a><br>'  # Добавлено для админа
-    
-    return user_info
+    response = make_response(redirect(url_for("dashboard")))
+    response.set_cookie("access_token", token, httponly=True, samesite="Lax")
+    return response
 
 
-@app.route('/logout')
+@app.route("/logout")
+@require_auth()
 def logout():
-    # Логируем выход (опционально)
-    # if session.get('logged_in'):
-    #     log_action(
-    #         user_type=session.get('type'),
-    #         user_id=session.get('user_id'),
-    #         action_type='LOGOUT',
-    #         details=f"Выход пользователя {session.get('name')}"
-    #     )
-    session.clear()
-    return redirect('/')
-
-
-# ========== АДМИНКА ==========
-@app.route('/admin/users')
-def admin_users():
-    if not session.get('logged_in') or session.get('role') != 'ADMIN':
-        return "🔒 Доступ только для администраторов", 403
-
-    clients = execute_query("SELECT clientid, fullname, login, role FROM clients ORDER BY clientid")
-    employees = execute_query("SELECT employeeid, fullname, login, role FROM employees ORDER BY employeeid")
-
-    cli_rows = ''.join(
-        f"<tr><td>C{c['CLIENTID']}</td><td>{c['FULLNAME']}</td><td>{c['LOGIN']}</td>"
-        f"<td>{c['ROLE']}</td><td><a href='/admin/users/delete/client/{c['CLIENTID']}'>Удалить</a></td></tr>"
-        for c in clients
+    redis_client.delete(f"session:{g.current_user['jti']}")
+    log_event(
+        event_type="AUTH_EVENT",
+        action="LOGOUT",
+        user_id=g.current_user["id"],
+        username=g.current_user["username"],
     )
-    emp_rows = ''.join(
-        f"<tr><td>E{e['EMPLOYEEID']}</td><td>{e['FULLNAME']}</td><td>{e['LOGIN']}</td>"
-        f"<td>{e['ROLE']}</td><td><a href='/admin/users/delete/employee/{e['EMPLOYEEID']}'>Удалить</a></td></tr>"
-        for e in employees
+    publish_data_change("session", "LOGOUT", g.current_user["id"], g.current_user["username"])
+    response = make_response(redirect(url_for("index")))
+    response.delete_cookie("access_token")
+    return response
+
+
+@app.route("/dashboard")
+@require_auth()
+def dashboard():
+    return render_template("dashboard.html", user=g.current_user)
+
+
+@app.route("/users", methods=["GET", "POST"])
+@require_auth(admin_only=True)
+def users():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        full_name = request.form.get("full_name", "").strip()
+        role = request.form.get("role", "USER").strip().upper()
+        password = request.form.get("password", "")
+        if role not in {"ADMIN", "USER"}:
+            flash("Роль должна быть ADMIN или USER.", "error")
+            return redirect(url_for("users"))
+        if not username or not full_name or not password:
+            flash("Заполните все поля для создания пользователя.", "error")
+            return redirect(url_for("users"))
+
+        try:
+            execute_sql(
+                "INSERT INTO users (username, full_name, password_hash, role) VALUES (?, ?, ?, ?)",
+                (username, full_name, generate_password_hash(password), role),
+            )
+            user_row = execute_sql("SELECT id FROM users WHERE username = ?", (username,), fetch="one")
+            sync_user_profile(user_row["id"])
+            invalidate_by_prefix(["cache:users_roles", "cache:analytics:"])
+            publish_data_change("users", "INSERT", user_row["id"], g.current_user["username"])
+            log_event(
+                event_type="USER_ACTION",
+                action="CREATE_USER",
+                user_id=g.current_user["id"],
+                username=g.current_user["username"],
+                details={"new_username": username, "role": role},
+            )
+            flash("Пользователь создан.", "success")
+        except sqlite3.IntegrityError:
+            flash("Пользователь с таким логином уже существует.", "error")
+        return redirect(url_for("users"))
+
+    cache_key = "cache:users_roles"
+    users_data = cache_get(cache_key)
+    if users_data is None:
+        rows = execute_sql(
+            "SELECT id, username, full_name, role, created_at FROM users ORDER BY id",
+            fetch="all",
+        )
+        users_data = rows_to_dicts(rows)
+        cache_set(cache_key, users_data, 300)
+    return render_template("users.html", users=users_data, user=g.current_user)
+
+
+@app.route("/users/delete/<int:user_id>", methods=["POST"])
+@require_auth(admin_only=True)
+def delete_user(user_id):
+    if user_id == g.current_user["id"]:
+        flash("Нельзя удалить самого себя.", "error")
+        return redirect(url_for("users"))
+    execute_sql("DELETE FROM users WHERE id = ?", (user_id,))
+    mongo_users.delete_one({"user_id": user_id})
+    invalidate_by_prefix(["cache:users_roles", "cache:analytics:"])
+    publish_data_change("users", "DELETE", user_id, g.current_user["username"])
+    log_event(
+        event_type="USER_ACTION",
+        action="DELETE_USER",
+        user_id=g.current_user["id"],
+        username=g.current_user["username"],
+        details={"deleted_user_id": user_id},
     )
+    flash("Пользователь удален.", "success")
+    return redirect(url_for("users"))
 
-    return f'''
-    <h1>⚙️ Управление пользователями</h1>
-    <h3>Клиенты</h3>
-    <table border="1" cellpadding="5">
-      <tr><th>ID</th><th>ФИО</th><th>Логин</th><th>Роль</th><th>Действие</th></tr>
-      {cli_rows}
-    </table>
-    <h3>Сотрудники</h3>
-    <table border="1" cellpadding="5">
-      <tr><th>ID</th><th>ФИО</th><th>Логин</th><th>Роль</th><th>Действие</th></tr>
-      {emp_rows}
-    </table>
-    <br>
-    <a href="/admin/users/add">➕ Добавить пользователя</a> |
-    <a href="/dashboard">← Панель</a>
-    '''
 
-@app.route('/admin/audit')
-def admin_audit():
-    # Получаем логи из базы. Теперь DETAILS будет строкой или None.
-    logs = execute_query('SELECT * FROM "AuditLog" ORDER BY LOG_ID DESC')
+@app.route("/orders", methods=["GET", "POST"])
+@require_auth()
+def orders():
+    user = g.current_user
+    services, ports = build_catalog_cache()
+    if request.method == "POST":
+        service_ids = [int(x) for x in request.form.getlist("service_ids")]
+        port_id_raw = request.form.get("port_id") or None
+        port_id = int(port_id_raw) if port_id_raw else None
+        assigned_employee = request.form.get("assigned_employee_id") or None
+        assigned_employee_id = int(assigned_employee) if assigned_employee else None
+        if not service_ids:
+            flash("Выберите хотя бы одну услугу.", "error")
+            return redirect(url_for("orders"))
 
-    # Формируем HTML таблицу
-    html = '''
-    <h1>📋 Журнал аудита</h1>
-    <table border="1" cellpadding="5">
-        <tr>
-            <th>LOG_ID</th>
-            <th>USER_ID</th>
-            <th>USER_TYPE</th>
-            <th>ACTION_TYPE</th>
-            <th>TABLE_NAME</th>
-            <th>RECORD_ID</th>
-            <th>DETAILS</th>
-            <th>CREATED_AT</th>
-        </tr>
-    '''
+        execute_sql(
+            "INSERT INTO orders (client_id, assigned_employee_id, port_id, status, amount) VALUES (?, ?, ?, ?, ?)",
+            (user["id"], assigned_employee_id, port_id, "CREATED", 0),
+        )
+        order_row = execute_sql("SELECT last_insert_rowid() AS id", fetch="one")
+        order_id = order_row["id"]
 
-    for log_entry in logs:
-        # DETAILS теперь строка или None, обрабатываем None
-        details_str = log_entry['DETAILS'] if log_entry['DETAILS'] is not None else 'N/A'
-        # CREATED_AT обычно datetime, str() сработает
-        created_at_str = str(log_entry['CREATED_AT']) if log_entry['CREATED_AT'] is not None else 'N/A'
-
-        html += f'''
-        <tr>
-            <td>{log_entry['LOG_ID']}</td>
-            <td>{log_entry['USER_ID']}</td>
-            <td>{log_entry['USER_TYPE']}</td>
-            <td>{log_entry['ACTION_TYPE']}</td>
-            <td>{log_entry['TABLE_NAME']}</td>
-            <td>{log_entry['RECORD_ID']}</td>
-            <td>{details_str}</td>
-            <td>{created_at_str}</td>
-        </tr>
-        '''
-
-    html += '''
-    </table>
-    <br>
-    <a href="/dashboard">← Назад</a>
-    '''
-
-    return html
-
-# ========== АДМИНКА: ДОБАВЛЕНИЕ ПОЛЬЗОВАТЕЛЕЙ ==========
-@app.route('/admin/users/add', methods=['GET', 'POST'])
-def admin_add_user():
-    if not session.get('logged_in') or session.get('role') != 'ADMIN':
-        return "🔒 Доступ только для администраторов", 403
-
-    if request.method == 'GET':
-        return '''
-        <h2>➕ Добавить пользователя</h2>
-        <form method="POST">
-          <label><input type="radio" name="type" value="client" checked> Клиент</label><br>
-          <label><input type="radio" name="type" value="employee"> Сотрудник</label><br><br>
-          
-          ФИО: <input name="fullname" required><br><br>
-          Логин: <input name="login" required><br><br>
-          Пароль: <input name="password" type="password" value="password" required><br><br>
-          
-          <!-- Поля только для клиента -->
-          <div id="client-fields">
-            Фирма: <input name="company"><br><br>
-            Город: <input name="city"><br><br>
-            Адрес: <input name="address"><br><br>
-            Телефон: <input name="phone"><br><br>
-          </div>
-          
-          <!-- Поля только для сотрудника -->
-          <div id="employee-fields" style="display:none;">
-            Адрес: <input name="emp_address"><br><br>
-            Телефон: <input name="emp_phone"><br><br>
-            Должность (POSITIONID): <input name="positionid" type="number" value="1"><br><br>
-            Роль: 
-            <select name="role">
-              <option value="USER">Пользователь</option>
-              <option value="ADMIN">Администратор</option>
-            </select><br><br>
-          </div>
-          
-          <button>Добавить</button>
-        </form>
-        
-        <script>
-        document.querySelectorAll('input[name="type"]').forEach(radio => {
-            radio.addEventListener('change', () => {
-                document.getElementById('client-fields').style.display = 
-                    radio.value === 'client' ? 'block' : 'none';
-                document.getElementById('employee-fields').style.display = 
-                    radio.value === 'employee' ? 'block' : 'none';
-            });
-        });
-        </script>
-        <a href="/admin/users">← Назад</a>
-        '''
-
-    try:
-        user_type = request.form['type']
-        pwd_hash = generate_password_hash(request.form['password'])
-
-        if user_type == 'client':
-            execute_query("""
-                INSERT INTO clients (clientid, fullname, company, city, address, phone_fax, login, password_hash, role)
-                VALUES (client_seq.NEXTVAL, :1, :2, :3, :4, :5, :6, :7, 'USER')
-            """, [
-                request.form['fullname'],
-                request.form.get('company', ''),
-                request.form.get('city', ''),
-                request.form.get('address', ''),
-                request.form.get('phone', ''),
-                request.form['login'],
-                pwd_hash
-            ])
-            msg = f"✅ Клиент «{request.form['fullname']}» добавлен."
-
-            # 👇 Логируем добавление клиента
-            log_action(
-                user_type='admin',
-                user_id=session.get('user_id'), # ID администратора
-                action_type='ADD_USER',
-                table_name='clients',
-                # record_id=None, # Можно получить ID, но для простоты оставим None
-                details=f"Администратор {session.get('name')} добавил клиента: {request.form['fullname']}, логин: {request.form['login']}"
+        total = 0.0
+        for sid in service_ids:
+            service = execute_sql("SELECT price FROM services WHERE id = ?", (sid,), fetch="one")
+            if not service:
+                continue
+            total += float(service["price"])
+            execute_sql(
+                "INSERT INTO order_items (order_id, service_id, quantity, unit_price) VALUES (?, ?, ?, ?)",
+                (order_id, sid, 1, service["price"]),
             )
+        execute_sql("UPDATE orders SET amount = ? WHERE id = ?", (total, order_id))
 
-        elif user_type == 'employee':
-            execute_query("""
-                INSERT INTO employees (employeeid, fullname, address, phone_fax, positionid, login, password_hash, role)
-                VALUES (employee_seq.NEXTVAL, :1, :2, :3, :4, :5, :6, :7)
-            """, [
-                request.form['fullname'],
-                request.form.get('emp_address', ''),
-                request.form.get('emp_phone', ''),
-                int(request.form['positionid']),
-                request.form['login'],
-                pwd_hash,
-                request.form['role']
-            ])
-            msg = f"✅ Сотрудник «{request.form['fullname']}» добавлен (роль: {request.form['role']})."
-
-            # 👇 Логируем добавление сотрудника
-            log_action(
-                user_type='admin',
-                user_id=session.get('user_id'), # ID администратора
-                action_type='ADD_USER',
-                table_name='employees',
-                # record_id=None,
-                details=f"Администратор {session.get('name')} добавил сотрудника: {request.form['fullname']}, логин: {request.form['login']}, роль: {request.form['role']}"
-            )
-
-        else:
-            return "❌ Неизвестный тип", 400
-
-        return msg + ' <a href="/admin/users">← Назад</a>'
-
-    except Exception as e:
-        return f"❌ Ошибка: {str(e)}", 500
-
-@app.route('/admin/users/delete/<string:type_>/<int:id_>')
-def admin_delete_user(type_, id_):
-    if not session.get('logged_in') or session.get('role') != 'ADMIN':
-        return "🔒 Доступ запрещён", 403
-
-    if type_ == 'client':
-        execute_query("DELETE FROM clients WHERE clientid = :1", [id_])
-        # 👇 Логируем удаление клиента
-        log_action(
-            user_type='admin',
-            user_id=session.get('user_id'), # ID администратора
-            action_type='DELETE_USER',
-            table_name='clients',
-            record_id=id_, # ID удалённого клиента
-            details=f"Администратор {session.get('name')} удалил клиента ID={id_}"
+        invalidate_by_prefix(["cache:orders:list:", "cache:analytics:"])
+        publish_data_change("orders", "INSERT", order_id, user["username"])
+        log_event(
+            event_type="USER_ACTION",
+            action="CREATE_ORDER",
+            user_id=user["id"],
+            username=user["username"],
+            details={"order_id": order_id, "services": service_ids, "amount": total},
         )
-    elif type_ == 'employee':
-        execute_query("DELETE FROM employees WHERE employeeid = :1", [id_])
-        # 👇 Логируем удаление сотрудника
-        log_action(
-            user_type='admin',
-            user_id=session.get('user_id'), # ID администратора
-            action_type='DELETE_USER',
-            table_name='employees',
-            record_id=id_, # ID удалённого сотрудника
-            details=f"Администратор {session.get('name')} удалил сотрудника ID={id_}"
-        )
-    else:
-        return "❌ Неизвестный тип", 400
+        flash("Заказ создан.", "success")
+        return redirect(url_for("orders"))
 
-    return f"✅ Пользователь {type_} {id_} удалён. <a href='/admin/users'>← Назад</a>"
-
-
-# ========== ЗАКАЗЫ ==========
-@app.route('/order/create', methods=['GET', 'POST'])
-def create_order():
-    if not session.get('logged_in') or session['type'] != 'client':
-        return "🔒 Доступ только для клиентов", 403
-
-    if request.method == 'GET':
-        # Получаем список услуг для выбора
-        # Используем правильное имя таблицы SERVICE
-        services = execute_query("SELECT serviceid, name, price FROM SERVICE ORDER BY name")
-        services_options = ''.join(
-            f"<option value='{s['SERVICEID']}'>{s['NAME']} - {s['PRICE']}</option>"
-            for s in services
-        )
-        return f'''
-        <h2>➕ Создать заказ</h2>
-        <form method="POST">
-          <!-- Поле DETAILS убрано, так как его нет в таблице ORDERS -->
-          Выберите услуги:<br>
-          <select name="service_ids" multiple size="5" required>
-            {services_options}
-          </select><br><br>
-          <button>Создать заказ</button>
-        </form>
-        <a href="/dashboard">← Назад</a>
-        '''
-
-    try:
-        # details = request.form['details'] # <-- details убрано
-        service_ids = request.form.getlist('service_ids')  # Получаем список выбранных serviceid
-
-        # Вставляем новый заказ
-        # Используем правильное имя таблицы ORDERS, УБРАНО details
-        execute_query("""
-            INSERT INTO ORDERS (orderid, orderdate, amount, clientid, employeeid, portid) -- details убрано
-            VALUES (order_seq.NEXTVAL, SYSDATE, 0, :1, NULL, NULL) -- details убрано
-        """, [session['user_id']])
-
-        # Получаем ID созданного заказа
-        order_id = execute_query("SELECT MAX(orderid) AS orderid FROM ORDERS WHERE clientid = :1", [session['user_id']])[0]['ORDERID']
-
-        # Вставляем связи заказ-услуга
-        # Используем правильное имя таблицы ORDERCOMPOSITION
-        total_amount = 0
-        for service_id in service_ids:
-            service = execute_query("SELECT price FROM SERVICE WHERE serviceid = :1", [service_id])[0]
-            total_amount += service['PRICE']
-            execute_query("INSERT INTO ORDERCOMPOSITION (serviceid, orderid) VALUES (:1, :2)", [service_id, order_id])
-
-        # Обновляем сумму заказа
-        execute_query("UPDATE ORDERS SET amount = :1 WHERE orderid = :2", [total_amount, order_id])
-
-        # Логируем создание заказа
-        log_action(
-            user_type=session['type'],
-            user_id=session['user_id'],
-            action_type='CREATE_ORDER',
-            table_name='ORDERS',
-            record_id=order_id,
-            details=f"Клиент {session['name']} создал заказ ID={order_id} с услугами: {', '.join(service_ids)}"
-        )
-
-        return f"✅ Заказ ID={order_id} успешно создан! <a href='/order/list'>→ Посмотреть заказы</a>"
-    except Exception as e:
-        return f"❌ Ошибка при создании заказа: {str(e)}", 500
+    status_filter = request.args.get("status", "").strip()
+    cache_key = f"cache:orders:list:{user['id']}:{user['role']}:{status_filter or 'all'}"
+    orders_data = cache_get(cache_key)
+    if orders_data is None:
+        sql = """
+            SELECT o.id, o.client_id, o.assigned_employee_id, o.port_id, o.status, o.amount, o.created_at,
+                   u.username AS client_username, p.name AS port_name
+            FROM orders o
+            JOIN users u ON u.id = o.client_id
+            LEFT JOIN ports p ON p.id = o.port_id
+        """
+        params = []
+        conditions = []
+        if user["role"] != "ADMIN":
+            conditions.append("o.client_id = ?")
+            params.append(user["id"])
+        if status_filter:
+            conditions.append("o.status = ?")
+            params.append(status_filter)
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY o.created_at DESC"
+        rows = execute_sql(sql, params, fetch="all")
+        orders_data = rows_to_dicts(rows)
+        cache_set(cache_key, orders_data, 120)
+    return render_template("orders.html", orders=orders_data, services=services, ports=ports, user=user)
 
 
-@app.route('/order/list')
-def list_orders():
-    if not session.get('logged_in'):
-        return redirect('/login')
+@app.route("/orders/update/<int:order_id>", methods=["POST"])
+@require_auth()
+def update_order(order_id):
+    user = g.current_user
+    status = request.form.get("status", "CREATED").upper()
+    allowed_statuses = {"CREATED", "IN_PROGRESS", "DONE", "CANCELLED"}
+    if status not in allowed_statuses:
+        flash("Недопустимый статус.", "error")
+        return redirect(url_for("orders"))
 
-    # --- Параметры сортировки ---
-    sort = request.args.get('sort', 'orderdate') # По умолчанию сортируем по дате
-    order = request.args.get('order', 'desc').lower() # По умолчанию по убыванию
-
-    # Проверяем, что sort - это допустимое имя столбца
-    allowed_sort_columns = {'orderid', 'orderdate', 'amount', 'clientid', 'employeeid', 'portid'}
-    if sort not in allowed_sort_columns:
-        sort = 'orderdate' # Используем значение по умолчанию, если столбец недопустим
-
-    # Проверяем, что order - это asc или desc
-    if order not in {'asc', 'desc'}:
-        order = 'desc' # Используем значение по умолчанию, если порядок недопустим
-
-    # --- Формирование SQL с сортировкой ---
-    order_clause = f"ORDER BY {sort} {order.upper()}"
-
-    if session['type'] == 'client':
-        # Клиент видит только свои заказы
-        orders = execute_query(f"SELECT * FROM ORDERS WHERE clientid = :1 {order_clause}", [session['user_id']]) # ORDERS
-        title = "📋 Мои заказы"
-    elif session['role'] in ['ADMIN', 'USER']:  # Сотрудники и админы видят все заказы
-        orders = execute_query(f"SELECT * FROM ORDERS {order_clause}") # ORDERS
-        title = "📋 Все заказы"
-    else:
-        return "🔒 Доступ запрещён", 403
-
-    # --- Формируем HTML таблицу ---
-    # --- Форма сортировки ---
-    sort_form = f'''
-    <form method="GET" style="display:inline;">
-        <label>Сортировать по:</label>
-        <select name="sort">
-            <option value="orderdate" {'selected' if sort == 'orderdate' else ''}>Дата заказа</option>
-            <option value="orderid" {'selected' if sort == 'orderid' else ''}>ID заказа</option>
-            <option value="amount" {'selected' if sort == 'amount' else ''}>Сумма</option>
-            <option value="clientid" {'selected' if sort == 'clientid' else ''}>ID клиента</option>
-            <option value="employeeid" {'selected' if sort == 'employeeid' else ''}>ID сотрудника</option>
-            <option value="portid" {'selected' if sort == 'portid' else ''}>ID порта</option>
-        </select>
-        <label>Порядок:</label>
-        <select name="order">
-            <option value="asc" {'selected' if order == 'asc' else ''}>По возрастанию</option>
-            <option value="desc" {'selected' if order == 'desc' else ''}>По убыванию</option>
-        </select>
-        <button type="submit">Применить</button>
-    </form>
-    <br><br>
-    '''
-
-    html = f'''
-    <h1>{title}</h1>
-    {sort_form}
-    <table border="1" cellpadding="5">
-        <tr>
-            <th>ORDERID</th>
-            <th>ORDERDATE</th>
-            <th>AMOUNT</th>
-            <th>CLIENTID</th>
-            <th>EMPLOYEEID</th>
-            <th>PORTID</th>
-            <th>Действия</th>
-        </tr>
-    '''
-
-    for order in orders:
-        # Получаем имя клиента
-        client_name = execute_query("SELECT fullname FROM clients WHERE clientid = :1", [order['CLIENTID']])[0]['FULLNAME']
-        # Получаем имя сотрудника (если есть)
-        employee_name = ''
-        if order['EMPLOYEEID']:
-            emp = execute_query("SELECT fullname FROM employees WHERE employeeid = :1", [order['EMPLOYEEID']])
-            if emp:
-                employee_name = emp[0]['FULLNAME']
-
-        actions = ""
-        if session['type'] == 'client' and order['CLIENTID'] == session['user_id']:
-            # Клиент может редактировать и удалять свой заказ
-            actions = f'<a href="/order/edit/{order["ORDERID"]}">✏️ Редактировать</a> | <a href="/order/delete/{order["ORDERID"]}">🗑 Удалить</a>'
-        elif session['role'] in ['ADMIN', 'USER']:
-            # Админ или сотрудник может редактировать и удалять любой заказ
-            actions = f'<a href="/admin/order/edit/{order["ORDERID"]}">✏️ Редактировать</a> | <a href="/admin/order/delete/{order["ORDERID"]}">🗑 Удалить</a>'
-
-        html += f'''
-        <tr>
-            <td>{order['ORDERID']}</td>
-            <td>{order['ORDERDATE']}</td>
-            <td>{order['AMOUNT']}</td>
-            <td>{client_name} (ID: {order['CLIENTID']})</td>
-            <td>{employee_name} (ID: {order['EMPLOYEEID'] or 'N/A'})</td>
-            <td>{order['PORTID'] or 'N/A'}</td>
-            <td>{actions}</td>
-        </tr>
-        '''
-
-    html += '''
-    </table>
-    <br>
-    '''
-
-    if session['type'] == 'client':
-        html += '<a href="/order/create">➕ Создать новый заказ</a> | '
-    html += '<a href="/dashboard">← Панель</a>'
-
-    return html
-
-
-@app.route('/order/edit/<int:order_id>', methods=['GET', 'POST'])
-def edit_order(order_id):
-    if not session.get('logged_in') or session['type'] != 'client':
-        return "🔒 Доступ только для клиентов", 403
-
-    # Проверяем, что заказ принадлежит текущему клиенту
-    order = execute_query("SELECT * FROM ORDERS WHERE orderid = :1 AND clientid = :2", [order_id, session['user_id']]) # ORDERS
+    order = execute_sql("SELECT id, client_id FROM orders WHERE id = ?", (order_id,), fetch="one")
     if not order:
-        return "❌ Заказ не найден или вы не имеете права на его редактирование", 404
+        flash("Заказ не найден.", "error")
+        return redirect(url_for("orders"))
+    if user["role"] != "ADMIN" and order["client_id"] != user["id"]:
+        return "Нет доступа к заказу", 403
 
-    if request.method == 'GET':
-        # Получаем текущие услуги заказа
-        current_services = execute_query("SELECT serviceid FROM ORDERCOMPOSITION WHERE orderid = :1", [order_id]) # ORDERCOMPOSITION
-        current_service_ids = [s['SERVICEID'] for s in current_services]
-
-        # Получаем список всех услуг
-        services = execute_query("SELECT serviceid, name, price FROM SERVICE ORDER BY name") # SERVICE
-        services_options = ''.join(
-            f"<option value='{s['SERVICEID']}' {'selected' if s['SERVICEID'] in current_service_ids else ''}>{s['NAME']} - {s['PRICE']}</option>"
-            for s in services
-        )
-
-        return f'''
-        <h2>✏️ Редактировать заказ ID={order_id}</h2>
-        <form method="POST">
-          <!-- Поле DETAILS убрано, так как его нет в таблице ORDERS -->
-          Выберите услуги:<br>
-          <select name="service_ids" multiple size="5" required>
-            {services_options}
-          </select><br><br>
-          <button>Сохранить изменения</button>
-        </form>
-        <a href="/order/list">← Назад к заказам</a>
-        '''
-
-    try:
-        # details = request.form['details'] # <-- details убрано
-        service_ids = request.form.getlist('service_ids')
-
-        # Обновляем описание заказа # <-- details убрано
-        # execute_query("UPDATE ORDERS SET details = :1 WHERE orderid = :2", [details, order_id]) # ORDERS
-
-        # Удаляем старые связи заказ-услуга
-        execute_query("DELETE FROM ORDERCOMPOSITION WHERE orderid = :1", [order_id]) # ORDERCOMPOSITION
-
-        # Вставляем новые связи
-        total_amount = 0
-        for service_id in service_ids:
-            service = execute_query("SELECT price FROM SERVICE WHERE serviceid = :1", [service_id])[0] # SERVICE
-            total_amount += service['PRICE']
-            execute_query("INSERT INTO ORDERCOMPOSITION (serviceid, orderid) VALUES (:1, :2)", [service_id, order_id]) # ORDERCOMPOSITION
-
-        # Обновляем сумму заказа
-        execute_query("UPDATE ORDERS SET amount = :1 WHERE orderid = :2", [total_amount, order_id]) # ORDERS
-
-        # Логируем редактирование заказа
-        log_action(
-            user_type=session['type'],
-            user_id=session['user_id'],
-            action_type='UPDATE_ORDER',
-            table_name='ORDERS',
-            record_id=order_id,
-            details=f"Клиент {session['name']} отредактировал заказ ID={order_id}"
-        )
-
-        return f"✅ Заказ ID={order_id} успешно обновлён! <a href='/order/list'>→ Посмотреть заказы</a>"
-    except Exception as e:
-        return f"❌ Ошибка при редактировании заказа: {str(e)}", 500
+    execute_sql("UPDATE orders SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (status, order_id))
+    invalidate_by_prefix(["cache:orders:list:", "cache:analytics:"])
+    publish_data_change("orders", "UPDATE", order_id, user["username"])
+    log_event(
+        event_type="USER_ACTION",
+        action="UPDATE_ORDER",
+        user_id=user["id"],
+        username=user["username"],
+        details={"order_id": order_id, "new_status": status},
+    )
+    flash("Заказ обновлен.", "success")
+    return redirect(url_for("orders"))
 
 
-@app.route('/order/delete/<int:order_id>')
+@app.route("/orders/delete/<int:order_id>", methods=["POST"])
+@require_auth()
 def delete_order(order_id):
-    if not session.get('logged_in') or session['type'] != 'client':
-        return "🔒 Доступ только для клиентов", 403
-
-    # Проверяем, что заказ принадлежит текущему клиенту
-    order = execute_query("SELECT * FROM ORDERS WHERE orderid = :1 AND clientid = :2", [order_id, session['user_id']]) # ORDERS
+    user = g.current_user
+    order = execute_sql("SELECT id, client_id FROM orders WHERE id = ?", (order_id,), fetch="one")
     if not order:
-        return "❌ Заказ не найден или вы не имеете права на его удаление", 404
+        flash("Заказ не найден.", "error")
+        return redirect(url_for("orders"))
+    if user["role"] != "ADMIN" and order["client_id"] != user["id"]:
+        return "Нет доступа к заказу", 403
 
-    # Удаляем связи заказ-услуга
-    execute_query("DELETE FROM ORDERCOMPOSITION WHERE orderid = :1", [order_id]) # ORDERCOMPOSITION
-    # Удаляем сам заказ
-    execute_query("DELETE FROM ORDERS WHERE orderid = :1", [order_id]) # ORDERS
+    execute_sql("DELETE FROM order_items WHERE order_id = ?", (order_id,))
+    execute_sql("DELETE FROM orders WHERE id = ?", (order_id,))
+    invalidate_by_prefix(["cache:orders:list:", "cache:analytics:"])
+    publish_data_change("orders", "DELETE", order_id, user["username"])
+    log_event(
+        event_type="USER_ACTION",
+        action="DELETE_ORDER",
+        user_id=user["id"],
+        username=user["username"],
+        details={"order_id": order_id},
+    )
+    flash("Заказ удален.", "success")
+    return redirect(url_for("orders"))
 
-    # Логируем удаление заказа
-    log_action(
-        user_type=session['type'],
-        user_id=session['user_id'],
-        action_type='DELETE_ORDER',
-        table_name='ORDERS',
-        record_id=order_id,
-        details=f"Клиент {session['name']} удалил заказ ID={order_id}"
+
+@app.route("/logs")
+@require_auth(admin_only=True)
+def logs():
+    username = request.args.get("username", "").strip()
+    event_type = request.args.get("event_type", "").strip()
+    start = request.args.get("start", "").strip()
+    end = request.args.get("end", "").strip()
+
+    criteria = {}
+    if username:
+        criteria["username"] = username
+    if event_type:
+        criteria["event_type"] = event_type
+    if start or end:
+        range_query = {}
+        if start:
+            range_query["$gte"] = datetime.fromisoformat(start)
+        if end:
+            range_query["$lte"] = datetime.fromisoformat(end)
+        criteria["created_at"] = range_query
+
+    docs = list(mongo_logs.find(criteria).sort("created_at", -1).limit(200))
+    return render_template("logs.html", logs=docs, user=g.current_user)
+
+
+def get_activity_grouping(period):
+    if period == "day":
+        return {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}}
+    if period == "week":
+        return {
+            "$concat": [
+                {"$toString": {"$isoWeekYear": "$created_at"}},
+                "-W",
+                {"$toString": {"$isoWeek": "$created_at"}},
+            ]
+        }
+    return {"$dateToString": {"format": "%Y-%m", "date": "$created_at"}}
+
+
+def export_report(data, fmt, filename):
+    if fmt == "json":
+        body = json_dumps(data)
+        return Response(body, mimetype="application/json", headers={"Content-Disposition": f"attachment; filename={filename}.json"})
+    if fmt == "csv":
+        if isinstance(data, dict):
+            data = [data]
+        if not data:
+            data = [{"message": "no data"}]
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=list(data[0].keys()))
+        writer.writeheader()
+        for row in data:
+            writer.writerow(row)
+        return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={filename}.csv"})
+    return None
+
+
+@app.route("/reports")
+@require_auth(admin_only=True)
+def reports():
+    period = request.args.get("period", "day")
+    export_format = request.args.get("export")
+    report_name = request.args.get("report", "activity")
+    cache_key = f"cache:analytics:activity:{period}"
+    activity = cache_get(cache_key)
+    if activity is None:
+        pipeline = [
+            {"$match": {"event_type": "USER_ACTION"}},
+            {"$group": {"_id": get_activity_grouping(period), "events": {"$sum": 1}}},
+            {"$project": {"period": "$_id", "events": 1, "_id": 0}},
+            {"$sort": {"period": 1}},
+        ]
+        activity = list(mongo_logs.aggregate(pipeline))
+        cache_set(cache_key, activity, 300)
+
+    top_key = "cache:analytics:top10"
+    top10 = cache_get(top_key)
+    if top10 is None:
+        top10 = list(
+            mongo_logs.aggregate(
+                [
+                    {"$match": {"event_type": "USER_ACTION", "user_id": {"$ne": None}}},
+                    {"$group": {"_id": "$user_id", "events_count": {"$sum": 1}}},
+                    {"$sort": {"events_count": -1}},
+                    {"$limit": 10},
+                    {"$lookup": {"from": "user_profiles", "localField": "_id", "foreignField": "user_id", "as": "profile"}},
+                    {"$project": {"user_id": "$_id", "events_count": 1, "username": {"$arrayElemAt": ["$profile.username", 0]}, "_id": 0}},
+                ]
+            )
+        )
+        cache_set(top_key, top10, 300)
+
+    crud_key = "cache:analytics:crud"
+    crud_stats = cache_get(crud_key)
+    if crud_stats is None:
+        crud_stats = list(
+            mongo_logs.aggregate(
+                [
+                    {"$match": {"event_type": "USER_ACTION"}},
+                    {"$project": {"op": {"$substrBytes": ["$action", 0, 6]}}},
+                    {"$group": {"_id": "$op", "count": {"$sum": 1}}},
+                    {"$project": {"operation": "$_id", "count": 1, "_id": 0}},
+                    {"$sort": {"count": -1}},
+                ]
+            )
+        )
+        cache_set(crud_key, crud_stats, 300)
+
+    trends_key = "cache:analytics:trends"
+    trends = cache_get(trends_key)
+    if trends is None:
+        trends = list(
+            mongo_logs.aggregate(
+                [
+                    {"$match": {"event_type": "USER_ACTION"}},
+                    {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d %H:00", "date": "$created_at"}}, "events": {"$sum": 1}}},
+                    {"$project": {"timeslot": "$_id", "events": 1, "_id": 0}},
+                    {"$sort": {"timeslot": 1}},
+                ]
+            )
+        )
+        cache_set(trends_key, trends, 300)
+
+    anomaly_key = "cache:analytics:anomalies"
+    anomalies = cache_get(anomaly_key)
+    if anomalies is None:
+        grouped = list(
+            mongo_logs.aggregate(
+                [
+                    {"$match": {"event_type": "USER_ACTION", "user_id": {"$ne": None}}},
+                    {"$group": {"_id": "$user_id", "count": {"$sum": 1}}},
+                    {"$sort": {"count": -1}},
+                ]
+            )
+        )
+        if grouped:
+            avg = sum(x["count"] for x in grouped) / len(grouped)
+            variance = sum((x["count"] - avg) ** 2 for x in grouped) / len(grouped)
+            std = variance ** 0.5
+            threshold = avg + 2 * std
+            anomalies = [{"user_id": x["_id"], "count": x["count"], "threshold": round(threshold, 2)} for x in grouped if x["count"] > threshold]
+        else:
+            anomalies = []
+        cache_set(anomaly_key, anomalies, 300)
+
+    if export_format:
+        dataset = {
+            "activity": activity,
+            "top10": top10,
+            "crud": crud_stats,
+            "trends": trends,
+            "anomalies": anomalies,
+        }
+        export_data = dataset.get(report_name, activity)
+        exported = export_report(export_data, export_format, f"analytics_{report_name}")
+        if exported:
+            return exported
+
+    return render_template(
+        "reports.html",
+        user=g.current_user,
+        activity=activity,
+        top10=top10,
+        crud_stats=crud_stats,
+        trends=trends,
+        anomalies=anomalies,
+        period=period,
     )
 
-    return f"✅ Заказ ID={order_id} успешно удалён. <a href='/order/list'>← Назад к заказам</a>"
+
+@app.route("/pubsub/events")
+@require_auth(admin_only=True)
+def pubsub_events():
+    events = redis_client.lrange("pubsub:events", 0, 49)
+    parsed = [json.loads(e) for e in events]
+    return render_template("pubsub_events.html", events=parsed, user=g.current_user)
 
 
-# ========== АДМИНКА: ЗАКАЗЫ ==========
-@app.route('/admin/orders')
-def admin_orders():
-    if not session.get('logged_in') or session.get('role') not in ['ADMIN', 'USER']:
-        return "🔒 Доступ только для администраторов и сотрудников", 403
-
-    # --- Параметры поиска ---
-    search_orderid = request.args.get('search_orderid', '').strip()
-    search_clientid = request.args.get('search_clientid', '').strip()
-    search_employeeid = request.args.get('search_employeeid', '').strip()
-    search_portid = request.args.get('search_portid', '').strip()
-    search_amount = request.args.get('search_amount', '').strip()
-
-    # --- Параметры сортировки ---
-    sort = request.args.get('sort', 'orderdate') # По умолчанию сортируем по дате
-    order = request.args.get('order', 'desc').lower() # По умолчанию по убыванию
-
-    # Проверяем, что sort - это допустимое имя столбца
-    allowed_sort_columns = {'orderid', 'orderdate', 'amount', 'clientid', 'employeeid', 'portid'}
-    if sort not in allowed_sort_columns:
-        sort = 'orderdate' # Используем значение по умолчанию, если столбец недопустим
-
-    # Проверяем, что order - это asc или desc
-    if order not in {'asc', 'desc'}:
-        order = 'desc' # Используем значение по умолчанию, если порядок недопустим
-
-    # --- Формирование SQL ---
-    base_query = "SELECT * FROM ORDERS"
-    where_conditions = []
-    params = []
-
-    # Добавляем условия WHERE для каждого непустого параметра поиска
-    if search_orderid:
-        where_conditions.append("orderid = :search_orderid")
-        params.append(search_orderid)
-    if search_clientid:
-        where_conditions.append("clientid = :search_clientid")
-        params.append(search_clientid)
-    if search_employeeid:
-        where_conditions.append("employeeid = :search_employeeid")
-        params.append(search_employeeid)
-    if search_portid:
-        where_conditions.append("portid = :search_portid")
-        params.append(search_portid)
-    if search_amount:
-        # Используем LIKE для поиска по amount, как и раньше
-        where_conditions.append("amount LIKE :search_amount")
-        params.append(f'%{search_amount}%')
-
-    # Собираем WHERE часть
-    where_clause = ""
-    if where_conditions:
-        where_clause = " WHERE " + " AND ".join(where_conditions)
-
-    order_clause = f" ORDER BY {sort} {order.upper()}"
-    final_query = base_query + where_clause + order_clause
-
-    orders = execute_query(final_query, params) # ORDERS
-
-    # --- Формируем HTML таблицу ---
-    # --- Форма поиска и сортировки ---
-    search_sort_form = f'''
-    <form method="GET" style="display:inline;">
-        <label>ID Заказа:</label>
-        <input type="text" name="search_orderid" value="{search_orderid}" placeholder="ID заказа">
-        <label>ID Клиента:</label>
-        <input type="text" name="search_clientid" value="{search_clientid}" placeholder="ID клиента">
-        <label>ID Сотрудника:</label>
-        <input type="text" name="search_employeeid" value="{search_employeeid}" placeholder="ID сотрудника">
-        <label>ID Порта:</label>
-        <input type="text" name="search_portid" value="{search_portid}" placeholder="ID порта">
-        <label>Сумма:</label>
-        <input type="text" name="search_amount" value="{search_amount}" placeholder="Сумма">
-        <button type="submit">Найти</button>
-    </form>
-    <form method="GET" style="display:inline; margin-left: 20px;">
-        <label>Сортировать по:</label>
-        <select name="sort">
-            <option value="orderdate" {'selected' if sort == 'orderdate' else ''}>Дата заказа</option>
-            <option value="orderid" {'selected' if sort == 'orderid' else ''}>ID заказа</option>
-            <option value="amount" {'selected' if sort == 'amount' else ''}>Сумма</option>
-            <option value="clientid" {'selected' if sort == 'clientid' else ''}>ID клиента</option>
-            <option value="employeeid" {'selected' if sort == 'employeeid' else ''}>ID сотрудника</option>
-            <option value="portid" {'selected' if sort == 'portid' else ''}>ID порта</option>
-        </select>
-        <label>Порядок:</label>
-        <select name="order">
-            <option value="asc" {'selected' if order == 'asc' else ''}>По возрастанию</option>
-            <option value="desc" {'selected' if order == 'desc' else ''}>По убыванию</option>
-        </select>
-        <button type="submit">Применить</button>
-    </form>
-    <br><br>
-    '''
-
-    html = f'''
-    <h1>📋 Все заказы</h1>
-    {search_sort_form}
-    <table border="1" cellpadding="5">
-        <tr>
-            <th>ORDERID</th>
-            <th>ORDERDATE</th>
-            <th>AMOUNT</th>
-            <th>CLIENTID</th>
-            <th>EMPLOYEEID</th>
-            <th>PORTID</th>
-            <th>Действия</th>
-        </tr>
-    '''
-
-    for order in orders:
-        # Получаем имя клиента
-        client_name = execute_query("SELECT fullname FROM clients WHERE clientid = :1", [order['CLIENTID']])[0]['FULLNAME']
-        # Получаем имя сотрудника (если есть)
-        employee_name = ''
-        if order['EMPLOYEEID']:
-            emp = execute_query("SELECT fullname FROM employees WHERE employeeid = :1", [order['EMPLOYEEID']])
-            if emp:
-                employee_name = emp[0]['FULLNAME']
-
-        actions = f'<a href="/admin/order/edit/{order["ORDERID"]}">✏️ Редактировать</a> | <a href="/admin/order/delete/{order["ORDERID"]}">🗑 Удалить</a>'
-
-        html += f'''
-        <tr>
-            <td>{order['ORDERID']}</td>
-            <td>{order['ORDERDATE']}</td>
-            <td>{order['AMOUNT']}</td>
-            <td>{client_name} (ID: {order['CLIENTID']})</td>
-            <td>{employee_name} (ID: {order['EMPLOYEEID'] or 'N/A'})</td>
-            <td>{order['PORTID'] or 'N/A'}</td>
-            <td>{actions}</td>
-        </tr>
-        '''
-
-    html += '''
-    </table>
-    <br>
-    <a href="/dashboard">← Панель</a>
-    '''
-
-    return html
-
-@app.route('/admin/order/edit/<int:order_id>', methods=['GET', 'POST'])
-def admin_edit_order(order_id):
-    if not session.get('logged_in') or session.get('role') not in ['ADMIN', 'USER']:
-        return "🔒 Доступ только для администраторов и сотрудников", 403
-
-    # Получаем заказ
-    order = execute_query("SELECT * FROM ORDERS WHERE orderid = :1", [order_id]) # ORDERS
-    if not order:
-        return "❌ Заказ не найден", 404
-
-    if request.method == 'GET':
-        # Получаем текущие услуги заказа
-        current_services = execute_query("SELECT serviceid FROM ORDERCOMPOSITION WHERE orderid = :1", [order_id]) # ORDERCOMPOSITION
-        current_service_ids = [s['SERVICEID'] for s in current_services]
-
-        # Получаем список всех услуг
-        services = execute_query("SELECT serviceid, name, price FROM SERVICE ORDER BY name") # SERVICE
-        services_options = ''.join(
-            f"<option value='{s['SERVICEID']}' {'selected' if s['SERVICEID'] in current_service_ids else ''}>{s['NAME']} - {s['PRICE']}</option>"
-            for s in services
-        )
-
-        # Получаем список всех портов
-        ports = execute_query("SELECT portid, servicename FROM Port ORDER BY portid") # Port
-        ports_options = ''.join(
-            f"<option value='{p['PORTID']}' {'selected' if p['PORTID'] == order[0]['PORTID'] else ''}>ID: {p['PORTID']} - {p['SERVICENAME']}</option>"
-            for p in ports
-        )
-
-        return f'''
-        <h2>✏️ Редактировать заказ ID={order_id}</h2>
-        <form method="POST">
-          <!-- Поле DETAILS убрано, так как его нет в таблице ORDERS -->
-          Выберите услуги:<br>
-          <select name="service_ids" multiple size="5" required>
-            {services_options}
-          </select><br><br>
-          <!-- Поле для выбора сотрудника (опционально) -->
-          <label>Назначить сотрудника:</label>
-          <select name="employeeid">
-            <option value="">Не назначено</option>
-            {"".join(f"<option value='{e["EMPLOYEEID"]}' {'selected' if e['EMPLOYEEID'] == order[0]['EMPLOYEEID'] else ''}>{e['FULLNAME']} (ID: {e['EMPLOYEEID']})</option>" for e in execute_query("SELECT employeeid, fullname FROM employees ORDER BY fullname"))}
-          </select><br><br>
-          <!-- Поле для выбора порта (опционально) -->
-          <label>Назначить порт:</label>
-          <select name="portid">
-            <option value="">Не назначен</option>
-            {ports_options}
-          </select><br><br>
-          <button>Сохранить изменения</button>
-        </form>
-        <a href="/admin/orders">← Назад к заказам</a>
-        '''
-
-    try:
-        # details = request.form['details'] # <-- details убрано
-        service_ids = request.form.getlist('service_ids')
-        employee_id = request.form.get('employeeid')  # Может быть пустой строкой
-        port_id = request.form.get('portid')  # Может быть пустой строкой
-
-        # Обновляем описание заказа, сотрудника и порт # <-- details убрано
-        update_fields = []
-        update_params = []
-        if employee_id:
-            update_fields.append("employeeid = :1")
-            update_params.append(employee_id)
-        else:
-            update_fields.append("employeeid = NULL")
-        if port_id:
-            update_fields.append("portid = :2")
-            update_params.append(port_id)
-        else:
-            update_fields.append("portid = NULL")
-        update_params.append(order_id) # Для WHERE
-
-        if update_fields:
-            update_sql = f"UPDATE ORDERS SET {', '.join(update_fields)} WHERE orderid = :{len(update_params)}"
-            execute_query(update_sql, update_params) # ORDERS, details убрано
-
-        # Удаляем старые связи заказ-услуга
-        execute_query("DELETE FROM ORDERCOMPOSITION WHERE orderid = :1", [order_id]) # ORDERCOMPOSITION
-
-        # Вставляем новые связи
-        total_amount = 0
-        for service_id in service_ids:
-            service = execute_query("SELECT price FROM SERVICE WHERE serviceid = :1", [service_id])[0] # SERVICE
-            total_amount += service['PRICE']
-            execute_query("INSERT INTO ORDERCOMPOSITION (serviceid, orderid) VALUES (:1, :2)", [service_id, order_id]) # ORDERCOMPOSITION
-
-        # Обновляем сумму заказа
-        execute_query("UPDATE ORDERS SET amount = :1 WHERE orderid = :2", [total_amount, order_id]) # ORDERS
-
-        # Логируем редактирование заказа администратором/сотрудником
-        log_action(
-            user_type=session['type'],
-            user_id=session['user_id'],
-            action_type='UPDATE_ORDER',
-            table_name='ORDERS',
-            record_id=order_id,
-            details=f"Администратор/сотрудник {session['name']} отредактировал заказ ID={order_id}. Изменены: employeeid='{employee_id}', portid='{port_id}', услуги='{', '.join(service_ids)}', amount='{total_amount}'"
-        )
-
-        return f"✅ Заказ ID={order_id} успешно обновлён! <a href='/admin/orders'>→ Посмотреть все заказы</a>"
-    except Exception as e:
-        return f"❌ Ошибка при редактировании заказа: {str(e)}", 500
-
-
-@app.route('/admin/order/delete/<int:order_id>')
-def admin_delete_order(order_id):
-    if not session.get('logged_in') or session.get('role') not in ['ADMIN', 'USER']:
-        return "🔒 Доступ только для администраторов и сотрудников", 403
-
-    # Удаляем связи заказ-услуга
-    execute_query("DELETE FROM ORDERCOMPOSITION WHERE orderid = :1", [order_id]) # ORDERCOMPOSITION
-    # Удаляем сам заказ
-    execute_query("DELETE FROM ORDERS WHERE orderid = :1", [order_id]) # ORDERS
-
-    # Логируем удаление заказа администратором/сотрудником
-    log_action(
-        user_type=session['type'],
-        user_id=session['user_id'],
-        action_type='DELETE_ORDER',
-        table_name='ORDERS',
-        record_id=order_id,
-        details=f"Администратор/сотрудник {session.get('name')} удалил заказ ID={order_id}"
+@app.errorhandler(Exception)
+def handle_exception(exc):
+    if isinstance(exc, HTTPException):
+        return exc
+    log_event(
+        event_type="APP_ERROR",
+        action="UNHANDLED_EXCEPTION",
+        level="ERROR",
+        username=getattr(g, "current_user", {}).get("username") if hasattr(g, "current_user") else None,
+        details={"error": str(exc), "path": request.path},
     )
+    return f"Внутренняя ошибка: {exc}", 500
 
-    return f"✅ Заказ ID={order_id} успешно удалён. <a href='/admin/orders'>← Назад к заказам</a>"
 
-
-# ========== ЗАПУСК ==========
-if __name__ == '__main__':
-    print("✅ Запуск...")
-    print("→ http://127.0.0.1:5000/init-db (1 раз)")
-    print("→ http://127.0.0.1:5000/login")
-    app.run(debug=True, port=5000)
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=int(os.getenv("PORT", "5000")))

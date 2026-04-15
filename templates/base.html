@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}SUBD Project{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+    <header class="topbar">
+        <div class="container topbar-inner">
+            <a class="brand" href="{{ url_for('index') }}">OrderFlow</a>
+            <nav class="nav">
+                {% if user %}
+                    <a href="{{ url_for('dashboard') }}">Панель</a>
+                    <a href="{{ url_for('orders') }}">Заказы</a>
+                    {% if user.role == 'ADMIN' %}
+                        <a href="{{ url_for('users') }}">Пользователи</a>
+                        <a href="{{ url_for('logs') }}">Логи</a>
+                        <a href="{{ url_for('reports') }}">Отчеты</a>
+                        <a href="{{ url_for('pubsub_events') }}">Pub/Sub</a>
+                    {% endif %}
+                    <a class="logout" href="{{ url_for('logout') }}">Выход</a>
+                {% else %}
+                    <a href="{{ url_for('login') }}">Вход</a>
+                {% endif %}
+            </nav>
+        </div>
+    </header>
+
+    <main class="container page">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                <div class="alerts">
+                    {% for category, message in messages %}
+                        <div class="alert {{ category }}">{{ message }}</div>
+                    {% endfor %}
+                </div>
+            {% endif %}
+        {% endwith %}
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>

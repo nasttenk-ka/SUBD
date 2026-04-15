@@ -1,31 +1,17 @@
-<!DOCTYPE html>
-<html>
-<head><title>Вход</title></head>
-<body>
-<h2>Вход</h2>
-<input id="login" placeholder="Логин" value="client1"><br>
-<input id="pass" type="password" placeholder="Пароль" value="password"><br>
-<button onclick="doLogin()">Войти</button>
+{% extends "base.html" %}
 
-<script>
-function doLogin() {
-    const login = document.getElementById('login').value;
-    const pass = document.getElementById('pass').value;
-    fetch('/login', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({identifier: login, password: pass})
-    })
-    .then(r => r.json())
-    .then(d => {
-        if (d.error) alert('❌ ' + d.error);
-        else {
-            alert('✅ ' + d.message);
-            document.cookie = "session=" + d.user.id; // упрощённо
-            location.href = '/dashboard';
-        }
-    });
-}
-</script>
-</body>
-</html>
+{% block title %}OrderFlow - Вход{% endblock %}
+
+{% block content %}
+<section class="card narrow">
+    <h1>Вход в систему</h1>
+    <p>Авторизация построена на JWT с хранением сессии в Redis.</p>
+    <form method="post" class="form-grid">
+        <label>Логин</label>
+        <input name="username" value="admin" required>
+        <label>Пароль</label>
+        <input name="password" type="password" value="admin123" required>
+        <button class="btn primary" type="submit">Войти</button>
+    </form>
+</section>
+{% endblock %}
